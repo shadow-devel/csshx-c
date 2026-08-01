@@ -1,0 +1,4 @@
+*.o
+csshx-c
+tests/test_core
+.DS_Store
