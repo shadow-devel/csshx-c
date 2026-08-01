@@ -57,6 +57,22 @@ MASTER_W=$(tmux display-message -p -t "$MASTER" '#{pane_width}')
 [ "$MASTER_W" = "$WIN_W" ] || fail "master pane not full width ($MASTER_W/$WIN_W)"
 [ "$MASTER_H" -le 6 ] || fail "master pane too tall ($MASTER_H rows)"
 
+# a slave "logging out" (EOF makes cat exit) closes its pane, and the
+# master notices and retiles the survivors back into an even grid
+FAKE2=$(tmux list-panes -t "$SESSION" -F '#{pane_id} #{pane_title}' \
+    | awk '$2 == "fake2" { print $1 }')
+[ -n "$FAKE2" ] || fail "fake2 pane not found by title"
+tmux send-keys -t "$FAKE2" C-d
+sleep 2
+NPANES=$(tmux list-panes -t "$SESSION" | wc -l | tr -d ' ')
+[ "$NPANES" = "3" ] || fail "expected 3 panes after slave logout, got $NPANES"
+# retiled = the two survivors share the space evenly; tmux's own collapse
+# would instead hand the dead pane's rows to a single neighbour
+HDIFF=$(tmux list-panes -t "$SESSION" -F '#{pane_id} #{pane_height}' \
+    | awk -v m="$MASTER" '$1 != m { print $2 }' \
+    | sort -n | awk 'NR==1{min=$1} {max=$1} END{print max-min}')
+[ "$HDIFF" -le 1 ] || fail "survivors not retiled evenly (height spread $HDIFF)"
+
 # Ctrl-A x in the master should close everything
 tmux send-keys -t "$MASTER" C-a x
 sleep 1
@@ -64,4 +80,4 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
     fail "session still alive after Ctrl-A x"
 fi
 
-echo "integration: OK (4 panes, broadcast 3/3, layout, exit)"
+echo "integration: OK (4 panes, broadcast 3/3, layout, retile-on-logout, exit)"

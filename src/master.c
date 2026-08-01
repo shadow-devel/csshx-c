@@ -46,6 +46,7 @@ static struct {
     int zoomed_id;               /* -1 = none */
     double started_at;
     bool ever_had_conn;
+    bool need_arrange;           /* retile after a slave's pane went away */
 } M;
 
 static double now_s(void) {
@@ -144,6 +145,12 @@ static size_t connected_count(void) {
     for (size_t i = 0; i < M.nslaves; i++)
         if (M.slaves[i].conn) n++;
     return n;
+}
+
+static bool any_hidden(void) {
+    for (size_t i = 0; i < M.nslaves; i++)
+        if (M.slaves[i].hidden) return true;
+    return false;
 }
 
 static int next_slave_id(void) {
@@ -887,9 +894,22 @@ static void drop_conn(conn_t *c) {
     }
     for (size_t i = 0; i < M.nslaves; i++) {
         if (M.slaves[i].conn == c) {
-            M.slaves[i].conn = NULL;             /* freed by remove_slave */
+            /* The slave process died, so tmux has already closed its pane;
+             * dropping the record here keeps our grid in step with reality
+             * (unlike a macOS window, a dead pane can't be closed later). */
+            bool was_zoomed = (M.zoomed_id == M.slaves[i].id);
+            bool was_visible = M.slaves[i].pane && !M.slaves[i].hidden;
+            M.slaves[i].conn = NULL;
             conn_free(c);
             remove_slave(&M.slaves[i]);
+            if (was_zoomed) {
+                /* the zoomed pane is gone: bring the hidden ones back */
+                M.zoomed_id = -1;
+                M.need_arrange = true;
+            } else if (was_visible && !any_hidden()) {
+                /* retile so tmux's collapsed layout goes back to the grid */
+                M.need_arrange = true;
+            }
             return;
         }
     }
@@ -1054,6 +1074,14 @@ int master_main(const char *selfpath) {
         free(fds);
         free(conn_of);
         free(all);
+
+        /* Retile once per loop pass, after every disconnect in this batch
+         * has been processed (avoids one relayout per dead slave when many
+         * sessions end at once). */
+        if (M.need_arrange) {
+            M.need_arrange = false;
+            arrange();
+        }
     }
 
     unlink(cfg.sock);
