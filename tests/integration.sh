@@ -80,4 +80,61 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
     fail "session still alive after Ctrl-A x"
 fi
 
-echo "integration: OK (4 panes, broadcast 3/3, layout, retile-on-logout, exit)"
+# ---------------------------------------------------------------------
+# Failure handling. The fake "ssh" fails at once for hosts named bad*
+# (exit 255, like ssh's own errors) or quick* (exit 1, like a remote
+# command failing), and cats stdin for everything else.
+FAKE_SSH_ARGS="sh -c 'case \$0 in bad*) echo cannot resolve \$0; exit 255;; quick*) exit 1;; esac; cat'"
+
+start_cluster() {
+    tmux kill-server 2>/dev/null || true
+    "$BIN" --ssh /usr/bin/env --ssh_args "$FAKE_SSH_ARGS" "$@" \
+        >/dev/null 2>&1 || fail "launcher exited non-zero for: $*"
+    sleep 3
+    SESSION=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | head -1)
+    [ -n "$SESSION" ] || fail "no session for: $*"
+}
+
+pane_of() {
+    tmux list-panes -t "$SESSION" -F '#{pane_id} #{pane_title}' \
+        | awk -v h="$1" '$2 == h { print $1 }'
+}
+
+# panes per slave row, top to bottom, e.g. "5 5" (master row dropped)
+row_shape() {
+    tmux list-panes -t "$SESSION" -F '#{pane_top}' | sort -n | uniq -c \
+        | awk 'NR > 1 { printf "%s%s", sep, $1; sep = " " }'
+}
+
+# A failing first host must not take the whole cluster down, and its
+# pane must stay open with the error until a key is pressed there.
+start_cluster bad1 g1 g2
+NPANES=$(tmux list-panes -t "$SESSION" | wc -l | tr -d ' ')
+[ "$NPANES" = "4" ] || fail "failing first host: expected 4 panes, got $NPANES"
+BAD=$(pane_of bad1)
+[ -n "$BAD" ] || fail "failed host's pane was not kept open"
+tmux capture-pane -p -t "$BAD" | grep -q "cannot resolve bad1" \
+    || fail "failed host's error text not visible"
+tmux send-keys -t "$BAD" x
+sleep 2
+NPANES=$(tmux list-panes -t "$SESSION" | wc -l | tr -d ' ')
+[ "$NPANES" = "3" ] || fail "key press did not close the failed pane ($NPANES panes)"
+SHAPE=$(row_shape)
+[ "$SHAPE" = "2" ] || fail "survivors not retiled after closing failed pane (rows: $SHAPE)"
+
+# A slave that dies before the launcher reports its pane must not leave
+# a phantom grid cell: 10 live panes tile 5+5, not 4+4+2.
+start_cluster g1 quick1 g2 g3 g4 g5 g6 g7 g8 g9 g10
+SHAPE=$(row_shape)
+[ "$SHAPE" = "5 5" ] || fail "phantom cell after early death (rows: $SHAPE, want 5 5)"
+
+# After logouts, the automatic column count follows the survivors:
+# 9 panes tile 3x3; with 4 left they must tile 2x2, not 3+1.
+start_cluster h1 h2 h3 h4 h5 h6 h7 h8 h9
+for H in h2 h4 h6 h8 h9; do tmux send-keys -t "$(pane_of $H)" C-d; done
+sleep 3
+SHAPE=$(row_shape)
+[ "$SHAPE" = "2 2" ] || fail "grid did not shrink after logouts (rows: $SHAPE, want 2 2)"
+
+echo "integration: OK (4 panes, broadcast 3/3, layout, retile-on-logout, exit," \
+     "failed-host hold, no phantom cells, grid shrink)"

@@ -47,6 +47,10 @@ static struct {
     double started_at;
     bool ever_had_conn;
     bool need_arrange;           /* retile after a slave's pane went away */
+    bool launcher_done;          /* launcher sent "done": all panes reported */
+    bool auto_cols;              /* column count is ours to pick (no tile_x
+                                    from the user, no g/G yet) */
+    int *dead_ids; size_t ndead, capdead;  /* slaves that connected and died */
 } M;
 
 static double now_s(void) {
@@ -153,10 +157,33 @@ static bool any_hidden(void) {
     return false;
 }
 
+static void mark_dead(int id) {
+    if (M.ndead == M.capdead) {
+        M.capdead = M.capdead ? M.capdead * 2 : 16;
+        M.dead_ids = xrealloc(M.dead_ids, M.capdead * sizeof(int));
+    }
+    M.dead_ids[M.ndead++] = id;
+}
+
+static bool is_dead(int id) {
+    for (size_t i = 0; i < M.ndead; i++)
+        if (M.dead_ids[i] == id) return true;
+    return false;
+}
+
+static size_t paned_count(void) {
+    size_t n = 0;
+    for (size_t i = 0; i < M.nslaves; i++)
+        if (M.slaves[i].pane) n++;
+    return n;
+}
+
 static int next_slave_id(void) {
     int max = 0;
     for (size_t i = 0; i < M.nslaves; i++)
         if (M.slaves[i].id > max) max = M.slaves[i].id;
+    for (size_t i = 0; i < M.ndead; i++)
+        if (M.dead_ids[i] > max) max = M.dead_ids[i];
     return max + 1;
 }
 
@@ -253,8 +280,13 @@ static void arrange(void) {
     }
 
     if (np > 0) {
-        int cols = grid_columns((int)np, cfg.tile_x, cfg.tile_y);
-        if (cfg.tile_x == 0) cfg.tile_x = cols;
+        /* While the column count is automatic, pick it afresh for the panes
+         * that exist now, so the grid shrinks as sessions end. */
+        int cols = grid_columns((int)np, M.auto_cols ? 0 : cfg.tile_x,
+                                cfg.tile_y);
+        if (cols > (int)np) cols = (int)np;
+        if (cols < 1) cols = 1;
+        if (M.auto_cols) cfg.tile_x = cols;
         int *lc = xmalloc(np * sizeof(int));
         int *lr = xmalloc(np * sizeof(int));
         for (size_t i = 0; i < np; i++) { lc[i] = (int)i % cols; lr[i] = (int)i / cols; }
@@ -528,12 +560,14 @@ static void parse_action(void) {
         case 's': consume(1); switch_and_parse(M_SENDSTRING); return;
         case 'G':
             consume(1);
+            M.auto_cols = false;
             cfg.tile_x = cfg.tile_x > 1 ? cfg.tile_x - 1 : 1;
             arrange();
             break;
         case 'g': {
             consume(1);
-            int maxc = (int)(M.nslaves ? M.nslaves : 1);
+            M.auto_cols = false;
+            int maxc = (int)(paned_count() ? paned_count() : 1);
             cfg.tile_x = cfg.tile_x < maxc ? cfg.tile_x + 1 : maxc;
             arrange();
             break;
@@ -846,12 +880,15 @@ static void handle_launcher_line(const char *line) {
     } else if (strncmp(line, "slave ", 6) == 0) {
         int id;
         char pane[64];
-        if (sscanf(line + 6, "%d %63s", &id, pane) == 2) {
+        /* A slave can connect and die before this report reaches us (its
+         * pane is gone by then); don't resurrect it as a phantom cell. */
+        if (sscanf(line + 6, "%d %63s", &id, pane) == 2 && !is_dead(id)) {
             slave_rec_t *rec = record_for(id);
             free(rec->pane);
             rec->pane = xstrdup(pane);
         }
     } else if (strcmp(line, "done") == 0) {
+        M.launcher_done = true;
         arrange();
     } else if (strcmp(line, "launcher") == 0) {
         /* greeting already consumed elsewhere; ignore */
@@ -899,6 +936,7 @@ static void drop_conn(conn_t *c) {
              * (unlike a macOS window, a dead pane can't be closed later). */
             bool was_zoomed = (M.zoomed_id == M.slaves[i].id);
             bool was_visible = M.slaves[i].pane && !M.slaves[i].hidden;
+            mark_dead(M.slaves[i].id);
             M.slaves[i].conn = NULL;
             conn_free(c);
             remove_slave(&M.slaves[i]);
@@ -960,8 +998,10 @@ static void process_conn(conn_t *c) {
 /* ------------------------------------------------------------- run loop */
 
 static bool should_continue(void) {
-    if (!M.ever_had_conn)
-        return now_s() - M.started_at < 120;      /* wait for the launcher */
+    /* Until the launcher has reported every pane, an early slave death is
+     * not the end of the session (bounded, in case the launcher crashed). */
+    if (!M.launcher_done)
+        return now_s() - M.started_at < 120;
     if (M.launcher) return true;
     if (connected_count() > 0) return true;
     double now = now_s();
@@ -991,6 +1031,7 @@ int master_main(const char *selfpath) {
     M.selfpath = selfpath;
     M.zoomed_id = -1;
     M.started_at = now_s();
+    M.auto_cols = cfg.tile_x == 0;
     M.need_redraw = true;
 
     if (!*cfg.sock) die("--sock sockfile is required");

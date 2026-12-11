@@ -57,6 +57,16 @@ static char *self_command(const char *selfpath, const char *mode,
     return cmd;
 }
 
+/* Send one protocol line to the master and wait (briefly) until it is
+ * written, so the master hears about each pane as soon as it exists. */
+static void send_line(conn_t *conn, const char *line) {
+    conn_queue(conn, line, strlen(line));
+    for (int i = 0; i < 100 && conn->wlen > 0; i++) {
+        struct pollfd p = { .fd = conn->fd, .events = POLLOUT, .revents = 0 };
+        if (poll(&p, 1, 100) > 0 && !conn_flush(conn)) break;
+    }
+}
+
 int launcher_main(const char *selfpath) {
     if (!tmux_available())
         die("tmux is required but was not found in PATH");
@@ -111,7 +121,12 @@ int launcher_main(const char *selfpath) {
     if (fd < 0) die("No master (gave up waiting on %s)", sock);
     conn_t *conn = conn_new(fd);
 
+    /* Identify ourselves before any slave pane exists: until the master
+     * knows the launcher is connected (and not yet "done"), a slave that
+     * dies at once must not look like the end of the whole session. */
     char *greeting = xasprintf("launcher\nmaster %s\n", master_pane);
+    send_line(conn, greeting);
+    free(greeting);
 
     for (int i = 0; i < nhosts; i++) {
         int id = i + 1;
@@ -129,27 +144,10 @@ int launcher_main(const char *selfpath) {
         tmux_run(NULL, 0, "select-layout", "-t", master_pane, "tiled",
                  (char *)NULL);
         char *line = xasprintf("slave %d %s\n", id, pane);
-        char *joined = xasprintf("%s%s", greeting, line);
-        free(greeting);
+        send_line(conn, line);
         free(line);
-        greeting = joined;
     }
-    {
-        char *joined = xasprintf("%sdone\n", greeting);
-        free(greeting);
-        greeting = joined;
-    }
-
-    conn_queue(conn, greeting, strlen(greeting));
-    free(greeting);
-
-    /* flush greeting (blocking-ish) */
-    for (int i = 0; i < 100 && conn->wlen > 0; i++) {
-        struct pollfd p = { .fd = conn->fd, .events = POLLOUT, .revents = 0 };
-        if (poll(&p, 1, 100) > 0) {
-            if (!conn_flush(conn)) break;
-        }
-    }
+    send_line(conn, "done\n");
     conn_free(conn);
     free(sock);
 

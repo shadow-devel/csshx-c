@@ -189,11 +189,40 @@ int slave_main(void) {
         }
     }
 
-    if (sock) conn_free(sock);
     close(ptyfd);
     int status = 0;
     if (waitpid(pid, &status, WNOHANG) != pid) waitpid(pid, &status, 0);
     if (WIFEXITED(status)) exit_status = WEXITSTATUS(status);
+
+    if (exit_status == 255 && stdin_open) {
+        /* ssh itself failed (bad host, refused, auth...): exiting now would
+         * make tmux close the pane and take the error with it. Hold the
+         * pane, and our master connection so the master keeps it in the
+         * grid, until a key is pressed here or the master goes away.
+         * Broadcast input is drained and ignored. */
+        printf("\r\n%s: ssh to %s failed (exit 255) - press any key to close",
+               CSSHX_PROG, cfg.slavehost);
+        fflush(stdout);
+        for (;;) {
+            struct pollfd hp[2];
+            nfds_t hn = 0;
+            hp[hn].fd = 0; hp[hn].events = POLLIN; hp[hn++].revents = 0;
+            if (sock && !sock->closed) {
+                hp[hn].fd = sock->fd; hp[hn].events = POLLIN; hp[hn++].revents = 0;
+            }
+            if (poll(hp, hn, -1) < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (hp[0].revents) break;              /* key pressed / pane gone */
+            if (hn > 1 && hp[1].revents) {
+                if (!conn_fill(sock)) break;       /* master exited */
+                sock->rlen = 0;
+            }
+        }
+    }
+
+    if (sock) conn_free(sock);
     term_restore();
     printf("\r\n%s: ssh to %s exited\r\n", CSSHX_PROG, cfg.slavehost);
     free(user); free(host); free(port);
