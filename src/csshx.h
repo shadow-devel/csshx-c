@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define CSSHX_VERSION "1.0.1"
+#define CSSHX_VERSION "1.0.2"
 #define CSSHX_PROG "csshx-c"
 
 /* ------------------------------------------------------------------ util */
